@@ -1,74 +1,400 @@
 # Smart Receipt & Expense Analyzer
 
-A local Streamlit app for reviewing receipt OCR, categorizing expenses, visualizing spending, and asking questions grounded in your saved receipts.
+An intelligent receipt management and expense analysis application built with **Computer Vision, Optical Character Recognition (OCR), Machine Learning, Natural Language Processing (NLP), and Retrieval-Augmented Generation (RAG)**.
 
-## Features
+The application is designed to extract information from receipt images, organize expenses, classify transactions, analyze spending patterns, and answer questions using locally stored receipt data.
 
-- Upload and review multiple JPG/JPEG/PNG receipts before saving.
-- Dashboard, weekly/monthly analytics, searchable receipt history, and CSV/PDF exports.
-- Editable receipt fields, item lines, category, currency, and OCR text.
-- SQLite persistence, schema migrations, exact-image duplicate detection, and receipt deletion/editing.
-- Local expense assistant that retrieves saved receipts and grounds answers in their recorded values.
+---
 
-## Technology stack
+## Project Overview
 
-- Python 3.10+
-- Streamlit for the web interface
-- OpenCV, NumPy, and Pillow for image decoding, quality assessment, orientation handling, and preprocessing
-- EasyOCR for local text recognition
-- pandas and scikit-learn for tabular data, TF-IDF, Logistic Regression, and the MLP neural network
-- SQLite for local receipt persistence
-- Plotly for charts
-- ReportLab for PDF exports
+**Smart Receipt & Expense Analyzer** simplifies expense tracking by converting receipt images into structured financial records.
 
-## CV, OCR, NLP, ML, DL, and RAG
+Instead of manually entering every transaction, users can upload a receipt image and let the application process it using image processing and OCR. Extracted information can then be reviewed, classified, stored, analyzed, and retrieved through the application's dashboard and assistant.
 
-- **Computer vision (CV):** EXIF orientation correction, perspective and deskew correction, grayscale conversion, contrast enhancement, denoising, thresholding, and image-quality diagnostics.
-- **OCR:** EasyOCR recognizes receipt text and confidence values. Raw OCR is preserved independently from the refined extraction text; targeted crop recognition helps resolve currency-symbol/amount confusion.
-- **NLP and extraction:** Receipt text is normalized and parsed for merchant, date, line items, prices, tax, currency, and totals. Amounts use decimal arithmetic. Uncertain or missing totals are surfaced for review rather than silently corrected or invented.
-- **Traditional ML:** A TF-IDF + Logistic Regression pipeline classifies expenses into the supported categories and can use reviewed category corrections during training.
-- **Deep learning:** A small CPU-friendly scikit-learn `MLPClassifier` is trained and persisted separately from Logistic Regression. Both models have prediction and held-out evaluation support.
-- **RAG assistant:** TF-IDF ranks locally saved receipt text for relevant context; structured questions use SQLite receipt fields and currency-aware arithmetic. Answers return supporting receipt references and do not call a hosted LLM.
+The project follows a **hybrid architecture**:
 
-The built-in classifier evaluation uses a small set of hand-authored examples. Its metrics are not a measure of accuracy on real-world receipts.
+- Local processing for receipt images, OCR, machine learning, and database operations.
+- Internet connectivity for currency exchange rates when enabled.
+- Optional AI integration for enhanced natural-language responses, subject to user consent.
 
-## Run locally
+## Key Features
 
-Python 3.10+ is recommended.
+### 1. Receipt Image Processing
+
+- Upload receipt images.
+- Image preprocessing using OpenCV.
+- Image enhancement for improved text recognition.
+- Receipt text extraction using EasyOCR.
+- Extraction of merchant, date, amounts, currency, and purchased items where recognizable.
+- Review and correction of extracted information.
+
+### 2. Optical Character Recognition (OCR)
+
+- Extract text from receipt images.
+- Process common receipt layouts.
+- Identify important financial information.
+- Handle common OCR recognition errors through validation and correction.
+- Preserve extracted text and structured receipt information for further processing.
+
+OCR accuracy depends on image quality, receipt layout, language support, and text clarity.
+
+### 3. Machine Learning-Based Expense Classification
+
+The application uses machine learning to categorize expenses based on transaction information.
+
+Models include:
+
+- Logistic Regression
+- Multi-Layer Perceptron (MLP)
+- TF-IDF text feature extraction
+
+The classification system can help organize expenses into categories such as food, groceries, transportation, shopping, and other spending groups.
+
+Predictions are intended to assist expense organization and should be reviewed when confidence is low.
+
+### 4. Natural Language Processing (NLP)
+
+NLP techniques help process extracted receipt text and transaction descriptions.
+
+Applications include:
+
+- Text cleaning and normalization.
+- Keyword and merchant information extraction.
+- Expense description processing.
+- Feature extraction for machine learning.
+- Natural-language retrieval of stored expense information.
+
+### 5. Retrieval-Augmented Generation (RAG)
+
+The project includes a receipt-focused retrieval system that uses locally stored financial information.
+
+The retrieval workflow is designed to:
+
+1. Retrieve relevant receipt records.
+2. Search transaction descriptions and extracted information.
+3. Execute structured database queries when appropriate.
+4. Generate answers grounded in available receipt data.
+
+The existing local retrieval implementation uses TF-IDF and structured SQLite queries. Optional generative AI integration is a planned extension and must remain disabled unless explicitly configured by the user.
+
+### 6. Expense Dashboard and Analytics
+
+The dashboard provides an overview of recorded expenses.
+
+Planned and existing analytical capabilities include:
+
+- Total recorded expenses.
+- Expense category breakdown.
+- Merchant-wise spending.
+- Spending trends.
+- Transaction history.
+- Currency-aware expense summaries.
+- Visual analytics and charts.
+
+### 7. Currency Management
+
+The application is designed to support multiple currencies.
+
+The hybrid upgrade plans to introduce:
+
+- Internet-based exchange-rate retrieval.
+- Exchange-rate caching.
+- Exchange-rate source and retrieval timestamps.
+- INR as a configurable reporting currency.
+- Preservation of original transaction amounts and currencies.
+
+**Important:** Currency conversion must use an available, timestamped exchange rate. The application must not silently treat different currencies as equivalent or invent missing exchange rates.
+
+### 8. Expense Management
+
+- Store receipt records locally.
+- Review and edit extracted information.
+- Maintain transaction history.
+- Detect potential duplicate receipts.
+- Organize expenses by category and merchant.
+- Export financial records.
+
+### 9. Data Export
+
+Supported export functionality includes:
+
+- CSV reports.
+- PDF reports.
+
+Exports help users review and maintain records outside the application.
+
+---
+
+## Technology Stack
+
+| Area | Technologies |
+|---|---|
+| Programming Language | Python 3.12 |
+| User Interface | Streamlit |
+| Computer Vision | OpenCV |
+| OCR | EasyOCR |
+| Data Processing | Pandas, NumPy |
+| Machine Learning | Scikit-learn |
+| NLP | TF-IDF, text preprocessing |
+| Deep Learning | MLP-based classifier |
+| Retrieval | TF-IDF, structured retrieval |
+| Database | SQLite |
+| Visualization | Plotly |
+| PDF Generation | ReportLab |
+| Testing | Pytest |
+| Version Control | Git and GitHub |
+
+## System Architecture
+
+The application follows a modular architecture.
+
+```text
+                 USER
+                   |
+                   v
+          STREAMLIT INTERFACE
+                   |
+                   v
+          RECEIPT IMAGE UPLOAD
+                   |
+                   v
+          COMPUTER VISION
+                OpenCV
+                   |
+                   v
+          OPTICAL CHARACTER
+             RECOGNITION
+               EasyOCR
+                   |
+                   v
+          INFORMATION EXTRACTION
+                   |
+                   v
+          NLP AND VALIDATION
+                   |
+                   v
+          EXPENSE CLASSIFICATION
+          Logistic Regression
+                  MLP
+                   |
+                   v
+          LOCAL SQLITE DATABASE
+                   |
+          +--------+--------+
+          |                 |
+          v                 v
+     ANALYTICS          LOCAL RAG
+          |                 |
+          v                 v
+     DASHBOARD        EXPENSE ASSISTANT
+          |
+          v
+     CSV / PDF EXPORTS
+
+       OPTIONAL HYBRID SERVICES
+          |
+          +--> Exchange-rate API
+          |
+          +--> Optional AI provider
+```
+
+Local receipt processing and database operations form the core of the application. External services are optional integrations and must not be required for basic receipt management.
+
+## Project Structure
+
+```text
+SMART-RECEIPT-EXPENSE-ANALYZER/
+│
+├── app.py
+├── run.sh
+├── requirements.txt
+├── README.md
+├── .gitignore
+│
+├── receipt_analyzer/
+│   ├── processing.py
+│   ├── classifier.py
+│   ├── rag.py
+│   ├── database.py
+│   └── exports.py
+│
+├── tests/
+│   └── test_*.py
+│
+└── data/
+    ├── receipts/
+    ├── database/
+    └── models/
+```
+
+The `data/` directory contains local application data and should not be committed to the public repository.
+
+Additional modules and directories may be introduced as the hybrid architecture is implemented.
+
+## Installation and Setup
+
+### Requirements
+
+- macOS, Linux, or Windows.
+- Python 3.12 recommended.
+- pip.
+- Git.
+- Internet connection for initial dependency installation and optional online services.
+
+### 1. Clone the Repository
 
 ```bash
-python3 -m venv .venv
+git clone https://github.com/sri872/smart-receipt-expense-analyzer.git
+```
+
+### 2. Open the Project Directory
+
+```bash
+cd smart-receipt-expense-analyzer
+```
+
+### 3. Create a Virtual Environment
+
+```bash
+python3.12 -m venv .venv
+```
+
+### 4. Activate the Virtual Environment
+
+```bash
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+```
+
+### 5. Install Dependencies
+
+```bash
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 6. Run the Application
+
+```bash
+chmod +x run.sh
 ./run.sh
 ```
 
-Open [http://localhost:8502](http://localhost:8502). If that port is in use, set `PORT` before running `./run.sh`. The script binds Streamlit to all interfaces; do not expose it to an untrusted network.
+Alternatively:
 
-On the first OCR request, EasyOCR may download its pretrained English recognition model. OCR and all subsequent processing run locally; no paid API or API key is used. Sample/demo records are synthetic, are explicitly marked, and are not represented as OCR output.
+```bash
+python -m streamlit run app.py
+```
 
-## Data locations
+Open the local address displayed by Streamlit in your browser. The default application port is **8502** when launched using the project script.
 
-By default, SQLite is stored at `data/expenses.db` and receipt images at `data/uploads/`. Override them with `RECEIPT_DB_PATH`, `RECEIPT_UPLOAD_DIR`, and `RECEIPT_DATA_DIR`.
+---
 
-Local data, receipt images, and generated classifier models are excluded from Git. The app does not currently encrypt its database or provide user authentication; keep the local data private and use the app only on a trusted network.
+## Testing
 
-## Screenshots
+The project uses Pytest for automated testing.
 
-No screenshots are included yet. Add only sanitized UI screenshots here; do not include receipt images, OCR text, merchant transaction details, or other personal data.
+Run the complete test suite:
 
-## Limitations
+```bash
+python -m pytest -v
+```
 
-- OCR quality depends on image quality, receipt layout, and supported language/model availability.
-- The default classifiers are trained on a small built-in text corpus; their predictions and confidence values are not production accuracy guarantees.
-- The assistant is local TF-IDF retrieval plus structured receipt queries, not a general-purpose generative language model.
-- Spending totals are kept separate by currency; no exchange-rate conversion is performed.
-- The application has no authentication or database encryption. Keep it on a trusted network and protect the local data directory.
-
-## Tests
+Run tests with a concise summary:
 
 ```bash
 python -m pytest -q
 ```
 
-Tests cover SQLite persistence/migrations/editing/duplicate checks, EXIF rotation, CSV/PDF exports, receipt parsing, both classifiers and held-out evaluation, and RAG retrieval/answers. A real-image Domino's regression test runs when its private local image is present; receipt images are intentionally not included in this repository. EasyOCR loads its pretrained model lazily when an image is processed.
+Tests should cover:
+
+- Receipt image processing.
+- OCR extraction and validation.
+- Expense classification.
+- Database operations.
+- Duplicate detection.
+- Retrieval and question answering.
+- Currency conversion and rate caching.
+- Export functionality.
+- Security controls and database migrations.
+
+Only verified test results should be reported as project achievements.
+
+## Privacy and Security
+
+The project is designed around local-first data processing.
+
+Security principles include:
+
+- Keep receipt images and financial records locally by default.
+- Do not commit private receipts, databases, model artifacts, credentials, or API keys to GitHub.
+- Store API credentials in environment variables or an appropriate secret store.
+- Require explicit consent before sending receipt-related information to an external AI service.
+- Send only the minimum information necessary to an external service.
+- Protect access to stored financial information.
+- Back up important local data before database migrations.
+
+Database encryption, authentication, and additional access controls should be described as implemented only after their functionality has been verified.
+
+## Hybrid Architecture
+
+The hybrid approach separates local processing from optional online services.
+
+| Component | Processing |
+|---|---|
+| Receipt image processing | Local |
+| OCR | Local |
+| Machine learning | Local |
+| Expense database | Local |
+| Basic retrieval | Local |
+| Dashboard and analytics | Local |
+| Currency exchange rates | Online when enabled |
+| Generative AI | Optional, with user consent |
+
+This design aims to preserve local functionality while allowing selected online capabilities.
+
+## Limitations
+
+- OCR accuracy depends on receipt quality, image resolution, layout, and language.
+- Some receipts may require manual correction.
+- Machine learning predictions depend on training data and may not always be correct.
+- Small training datasets cannot establish production-level classification accuracy.
+- Local retrieval is limited to available receipt records and implemented query capabilities.
+- Currency conversion depends on the availability and reliability of exchange-rate services.
+- Optional external AI services may require an internet connection and API credentials.
+- The application is an expense-management and educational project, not an accounting or tax-compliance system.
+
+## Future Enhancements
+
+Potential improvements include:
+
+- More robust multilingual receipt processing.
+- Better merchant and line-item extraction.
+- Expanded and properly evaluated expense-classification datasets.
+- Improved semantic retrieval.
+- Optional AI-powered financial question answering.
+- Reliable historical exchange-rate support.
+- Stronger authentication and data protection.
+- Additional analytical reports and export formats.
+
+These enhancements should be marked complete only after implementation and testing.
+
+## Project Status
+
+**Project:** Smart Receipt & Expense Analyzer
+
+**Repository:** [GitHub Repository](https://github.com/sri872/smart-receipt-expense-analyzer)
+
+**Development approach:** Python-based, modular, local-first hybrid architecture.
+
+The existing application provides receipt processing, expense classification, local storage, retrieval, analytics, and export functionality. Additional hybrid capabilities are subject to implementation and verification.
+
+## Author
+
+**Developed as a Computer Science and Engineering project.**
+
+GitHub: [sri872](https://github.com/sri872)
+
+---
+
+*Smart Receipt & Expense Analyzer — Turning receipt images into organized and understandable expense information.*
