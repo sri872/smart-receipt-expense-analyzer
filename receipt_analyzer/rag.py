@@ -9,14 +9,22 @@ import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from .database import CATEGORIES
+from .analytics import unique_receipts
+from .budget import budget_status
+from .database import CATEGORIES, category_equivalents
 
 
 def _document(receipt: dict[str, Any]) -> str:
-    return " ".join(
+    fields = [
         str(receipt.get(key) or "")
         for key in ("merchant", "receipt_date", "total", "tax", "currency", "category", "ocr_text", "filename")
+    ]
+    fields.extend(
+        str(item.get("description") or "")
+        for item in receipt.get("items") or []
+        if isinstance(item, dict)
     )
+    return " ".join(fields)
 
 
 def retrieve_receipts(
@@ -42,29 +50,72 @@ def retrieve_receipts(
     ]
 
 
+_CATEGORY_SYNONYMS = {
+    "groceries": "Groceries",
+    "grocery": "Groceries",
+    "clothing": "Clothing & Apparel",
+    "clothes": "Clothing & Apparel",
+    "apparel": "Clothing & Apparel",
+    "food": "Food & Dining",
+    "dining": "Food & Dining",
+    "restaurant": "Food & Dining",
+    "meal": "Food & Dining",
+    "electronics": "Electronics",
+    "electronic": "Electronics",
+    "device": "Electronics",
+    "healthcare": "Healthcare & Pharmacy",
+    "health": "Healthcare & Pharmacy",
+    "medical": "Healthcare & Pharmacy",
+    "pharmacy": "Healthcare & Pharmacy",
+    "transportation": "Transportation",
+    "transport": "Transportation",
+    "transit": "Transportation",
+    "gas station": "Fuel",
+    "petrol": "Fuel",
+    "gasoline": "Fuel",
+    "fuel": "Fuel",
+    "entertainment": "Entertainment",
+    "movie": "Entertainment",
+    "cinema": "Entertainment",
+    "shopping": "Shopping & Lifestyle",
+    "lifestyle": "Shopping & Lifestyle",
+    "utilities": "Utilities & Bills",
+    "utility": "Utilities & Bills",
+    "bills": "Utilities & Bills",
+    "gas bill": "Utilities & Bills",
+    "electric bill": "Utilities & Bills",
+    "education": "Education",
+    "school": "Education",
+    "travel": "Travel",
+    "trip": "Travel",
+    "vacation": "Travel",
+    "personal care": "Personal Care",
+    "grooming": "Personal Care",
+    "beauty": "Personal Care",
+}
+
+
 def _matching_category(question: str) -> str | None:
     normalized = question.lower()
     for category in CATEGORIES:
         if re.search(rf"\b{re.escape(category.lower())}\b", normalized):
             return category
-    aliases = {
-        "food": "Food",
-        "groceries": "Groceries",
-        "grocery": "Groceries",
-        "transport": "Transport",
-        "shopping": "Shopping",
-        "health": "Healthcare",
-        "medical": "Healthcare",
-        "entertainment": "Entertainment",
-        "bills": "Bills",
-        "education": "Education",
-        "travel": "Travel",
-    }
-    return next((value for word, value in aliases.items() if re.search(rf"\b{word}\b", normalized)), None)
+    for word, value in sorted(
+        _CATEGORY_SYNONYMS.items(), key=lambda item: len(item[0]), reverse=True
+    ):
+        if re.search(rf"\b{re.escape(word)}\b", normalized):
+            return value
+    return None
 
 
-def _month_bounds(question: str) -> tuple[date, date] | None:
-    today = date.today()
+def _category_matches(record: dict[str, Any], category: str) -> bool:
+    return str(record.get("category") or "Other") in category_equivalents(category)
+
+
+def _month_bounds(
+    question: str, today: date | None = None
+) -> tuple[date, date] | None:
+    today = today or date.today()
     lowered = question.lower()
     first_this_month = today.replace(day=1)
     if re.search(r"\b(this month|current month)\b", lowered):
@@ -73,6 +124,26 @@ def _month_bounds(question: str) -> tuple[date, date] | None:
         end = first_this_month - timedelta(days=1)
         return end.replace(day=1), end
     return None
+
+
+def _year_bounds(
+    question: str, today: date | None = None
+) -> tuple[date, date] | None:
+    today = today or date.today()
+    lowered = question.lower()
+    if re.search(r"\b(last|previous)\s+year\b", lowered):
+        year = today.year - 1
+    elif re.search(r"\b(this|current)\s+year\b", lowered):
+        year = today.year
+    else:
+        explicit_year = re.search(r"\b(?:19|20)\d{2}\b", lowered)
+        if explicit_year:
+            year = int(explicit_year.group())
+        elif re.search(r"\b(year|yearly|annual|annually)\b", lowered):
+            year = today.year
+        else:
+            return None
+    return date(year, 1, 1), date(year, 12, 31)
 
 
 def _month_match(receipt: dict[str, Any], bounds: tuple[date, date]) -> bool:
@@ -86,14 +157,31 @@ def _month_match(receipt: dict[str, Any], bounds: tuple[date, date]) -> bool:
         return False
 
 
+def _receipt_date(receipt: dict[str, Any]) -> date | None:
+    value = receipt.get("receipt_date")
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def _previous_month_bounds(today: date) -> tuple[date, date]:
+    first_this_month = today.replace(day=1)
+    last_previous_month = first_this_month - timedelta(days=1)
+    return last_previous_month.replace(day=1), last_previous_month
+
+
 def _amount(receipt: dict[str, Any]) -> Decimal | None:
     value = receipt.get("total")
     if value is None or value == "":
         return None
     try:
-        return Decimal(str(value))
+        amount = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
+    return amount if amount.is_finite() else None
 
 
 def _tax_amount(receipt: dict[str, Any]) -> Decimal | None:
@@ -101,9 +189,10 @@ def _tax_amount(receipt: dict[str, Any]) -> Decimal | None:
     if value is None:
         return None
     try:
-        return Decimal(str(value))
+        amount = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
+    return amount if amount.is_finite() else None
 
 
 def _currency(receipt: dict[str, Any]) -> str:
@@ -132,8 +221,14 @@ def _format_number(value: Decimal | float) -> str:
     return f"{value:,.2f}"
 
 
-def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, Any]:
+def answer_question(
+    question: str,
+    receipts: list[dict[str, Any]],
+    budgets: list[dict[str, Any]] | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
     """Answer only from retrieved receipt records and return those records as evidence."""
+    receipts = unique_receipts(receipts)
     if not receipts:
         return {
             "answer": "I couldn't find relevant saved receipt data to answer that. Add receipts or try a more specific question.",
@@ -142,7 +237,28 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
 
     lowered = question.lower()
     category = _matching_category(question)
-    bounds = _month_bounds(question)
+    today = today or date.today()
+    bounds = _month_bounds(question, today)
+    year_bounds = _year_bounds(question, today)
+    compare_current_previous = bool(
+        re.search(r"\b(compar\w*|versus|vs\.?)\b", lowered)
+        and re.search(r"\b(this|current)\s+month\b", lowered)
+        and re.search(r"\b(last|previous)\s+month\b", lowered)
+    )
+    average_daily_query = bool(
+        re.search(r"\b(average|avg)\b", lowered)
+        and re.search(r"\b(daily|per\s+day)\b", lowered)
+    )
+    increase_query = bool(re.search(r"\b(increas|ris|grew|growth)\w*\b", lowered))
+    category_increase_query = bool(
+        re.search(r"\b(category|categories|expense|expenses|spending)\b", lowered)
+        and increase_query
+    )
+    top_merchant_query = bool(
+        re.search(r"\b(top|highest|most|rank|largest)\b", lowered)
+        and re.search(r"\bmerchants?\b", lowered)
+    )
+    budget_query = bool(re.search(r"\bbudget\b", lowered))
     tax_query = bool(re.search(r"\b(tax|gst|vat)\b", lowered))
     merchant_lookup = bool(
         re.search(r"\b(find|search|show|list)\b", lowered)
@@ -154,6 +270,13 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
     structured_query = bool(
         category
         or bounds
+        or year_bounds
+        or compare_current_previous
+        or average_daily_query
+        or category_increase_query
+        or increase_query
+        or top_merchant_query
+        or budget_query
         or tax_query
         or spend_query
         or re.search(
@@ -181,10 +304,22 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
 
     candidates = retrieved
     if category:
-        candidates = [row for row in candidates if row.get("category") == category]
-    if bounds:
+        candidates = [row for row in candidates if _category_matches(row, category)]
+    if bounds and not compare_current_previous:
         candidates = [row for row in candidates if _month_match(row, bounds)]
-    if category or bounds:
+    if year_bounds:
+        candidates = [
+            row for row in candidates
+            if (day := _receipt_date(row)) is not None
+            and year_bounds[0] <= day <= year_bounds[1]
+        ]
+    if (category or bounds or year_bounds) and not candidates and not compare_current_previous:
+        qualifier = category or ("that year" if year_bounds else "that period")
+        return {
+            "answer": f"I couldn't find saved receipts matching {qualifier}.",
+            "receipts": [],
+        }
+    if category or (bounds and not compare_current_previous) or year_bounds:
         if not candidates:
             qualifier = category or "that period"
             return {
@@ -193,7 +328,43 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
             }
 
     evidence = candidates[:10]
-    if re.search(r"\b(which|what).*(merchant).*(most|highest)|merchant.*(most|highest)", lowered):
+    if top_merchant_query:
+        totals: dict[tuple[str, str], Decimal] = {}
+        for row in candidates:
+            amount = _amount(row)
+            if amount is None:
+                continue
+            merchant = str(row.get("merchant") or "Not detected")
+            key = (_currency(row), merchant)
+            totals[key] = totals.get(key, Decimal("0")) + amount
+        ranked: dict[str, list[tuple[str, Decimal]]] = {}
+        for (code, merchant), amount in totals.items():
+            ranked.setdefault(code, []).append((merchant, amount))
+        top_rows = {
+            code: sorted(rows, key=lambda item: (-item[1], item[0]))[:5]
+            for code, rows in ranked.items()
+        }
+        message = (
+            "Top merchant spending by currency: " + "; ".join(
+                f"{code}: " + ", ".join(
+                    f"{merchant} ({_format_number(amount)})"
+                    for merchant, amount in rows
+                )
+                for code, rows in sorted(top_rows.items())
+            ) + "."
+            if top_rows
+            else "No saved receipt totals are available to rank merchants."
+        )
+        merchant_keys = {
+            (code, merchant)
+            for code, rows in top_rows.items()
+            for merchant, _ in rows
+        }
+        evidence = [
+            row for row in candidates
+            if (_currency(row), str(row.get("merchant") or "Not detected")) in merchant_keys
+        ][:10]
+    elif re.search(r"\b(which|what).*(merchant).*(most|highest)|merchant.*(most|highest)", lowered):
         totals: dict[tuple[str, str], Decimal] = {}
         for row in candidates:
             merchant = row.get("merchant") or "Not detected"
@@ -215,7 +386,10 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
             row for row in candidates
             if (_currency(row), row.get("merchant") or "Not detected") in winner_keys
         ]
-    elif re.search(r"\b(category).*(most|highest)|most.*category", lowered):
+    elif (
+        re.search(r"\b(category).*(most|highest)|most.*category", lowered)
+        and not category_increase_query
+    ):
         totals: dict[tuple[str, str], Decimal] = {}
         for row in retrieved:
             name = row.get("category") or "Other"
@@ -237,6 +411,131 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
             row for row in retrieved
             if (_currency(row), row.get("category") or "Other") in winner_keys
         ]
+    elif average_daily_query:
+        dated = [
+            row for row in candidates
+            if _receipt_date(row) is not None and _amount(row) is not None
+        ]
+        if bounds:
+            dated = [row for row in dated if _month_match(row, bounds)]
+        if not dated:
+            evidence = []
+            message = "I couldn't calculate average daily spending because there are no dated receipts with recorded totals for that period."
+        else:
+            days = [_receipt_date(row) for row in dated]
+            start_day, end_day = min(days), max(days)
+            if bounds:
+                start_day, end_day = bounds
+            elapsed_days = (end_day - start_day).days + 1
+            totals: dict[str, Decimal] = {}
+            for row in dated:
+                currency_code = _currency(row)
+                totals[currency_code] = totals.get(currency_code, Decimal("0")) + (
+                    _amount(row) or Decimal("0")
+                )
+            daily = " · ".join(
+                f"{code} {_format_number(total / elapsed_days)} per day"
+                for code, total in sorted(totals.items())
+            )
+            message = (
+                f"Average recorded spending per calendar day from {start_day.isoformat()} "
+                f"through {end_day.isoformat()} ({elapsed_days} day(s)): {daily}. "
+                "Only days within this date span are included; currencies remain separate."
+            )
+            evidence = dated[:10]
+    elif category_increase_query or compare_current_previous:
+        current_start = today.replace(day=1)
+        previous_start, previous_end = _previous_month_bounds(today)
+        month_totals: dict[tuple[str, str, str], Decimal] = {}
+        relevant = []
+        for row in candidates:
+            day = _receipt_date(row)
+            amount = _amount(row)
+            if day is None or amount is None:
+                continue
+            period = (
+                "current" if current_start <= day <= today
+                else "previous" if previous_start <= day <= previous_end
+                else None
+            )
+            if period is None:
+                continue
+            name = str(row.get("category") or "Other")
+            currency_code = _currency(row)
+            key = (currency_code, name, period)
+            month_totals[key] = month_totals.get(key, Decimal("0")) + amount
+            relevant.append(row)
+        if not relevant:
+            message = "I couldn't compare categories because there are no dated receipts with recorded totals in this month or last month."
+            evidence = []
+        elif category_increase_query:
+            differences = []
+            currencies = sorted({key[0] for key in month_totals})
+            categories = sorted({key[1] for key in month_totals})
+            for currency_code in currencies:
+                for name in categories:
+                    current = month_totals.get((currency_code, name, "current"), Decimal("0"))
+                    previous = month_totals.get((currency_code, name, "previous"), Decimal("0"))
+                    differences.append((currency_code, name, current - previous, current, previous))
+            winners: dict[str, tuple[str, Decimal, Decimal, Decimal]] = {}
+            for currency_code, name, difference, current, previous in differences:
+                if currency_code not in winners or difference > winners[currency_code][1]:
+                    winners[currency_code] = (name, difference, current, previous)
+            increased = [
+                (currency_code, name, difference, current, previous)
+                for currency_code, (name, difference, current, previous) in winners.items()
+                if difference > 0
+            ]
+            if increased:
+                message = "Largest category increase by currency from last month to this month: " + "; ".join(
+                    f"{code}: {name} increased by {_format_number(difference)} "
+                    f"({_format_number(previous)} to {_format_number(current)})"
+                    for code, name, difference, current, previous in sorted(increased)
+                ) + "."
+            else:
+                message = "No category has higher recorded spending this month than last month."
+            evidence = relevant[:10]
+        else:
+            currencies = sorted({key[0] for key in month_totals})
+            message = "Recorded spending comparison by currency: " + "; ".join(
+                f"{code}: {previous_start:%Y-%m} "
+                f"{_format_number(sum((value for (c, _, period), value in month_totals.items() if c == code and period == 'previous'), Decimal('0')))}, "
+                f"{current_start:%Y-%m} "
+                f"{_format_number(sum((value for (c, _, period), value in month_totals.items() if c == code and period == 'current'), Decimal('0')))}"
+                for code in currencies
+            ) + "."
+            evidence = relevant[:10]
+    elif budget_query:
+        target_month = bounds[0].strftime("%Y-%m") if bounds else today.strftime("%Y-%m")
+        statuses = budget_status(budgets or [], receipts, target_month)
+        if not statuses:
+            evidence = []
+            message = (
+                f"No monthly budgets are saved for {target_month}; "
+                "I can't determine whether spending is over budget."
+            )
+        else:
+            message = "Recorded budget utilization for " + target_month + ": " + "; ".join(
+                f"{row['category']} ({row['currency']}) "
+                f"{_format_number(Decimal(str(row['spent'])))} / "
+                f"{_format_number(Decimal(str(row['amount'])))} "
+                f"({row['utilization']:.0%})"
+                + (" - over budget" if row["over_budget"] else "")
+                for row in statuses
+            ) + "."
+            matching_currencies = {
+                str(row["currency"]).upper() for row in statuses
+            }
+            matching_categories: set[str] = set()
+            for row in statuses:
+                matching_categories.update(category_equivalents(str(row["category"])))
+            evidence = [
+                row for row in receipts
+                if _receipt_date(row)
+                and _receipt_date(row).strftime("%Y-%m") == target_month
+                and _currency(row).upper() in matching_currencies
+                and str(row.get("category") or "Other") in matching_categories
+            ][:10]
     elif tax_query:
         tax_rows = [row for row in candidates if _tax_amount(row) is not None]
         tax_totals: dict[str, Decimal] = {}
@@ -314,8 +613,10 @@ def answer_question(question: str, receipts: list[dict[str, Any]]) -> dict[str, 
                 f"{code}: {recent[0][0]} {_format_number(recent[0][1])}, {recent[1][0]} {_format_number(recent[1][1])}"
                 for code, recent in comparisons
             ) + "."
-    elif category or bounds or spend_query or re.search(r"\b(total)\b", lowered):
-        descriptor = category or ("this period" if bounds else "the retrieved receipts")
+    elif category or bounds or year_bounds or spend_query or re.search(r"\b(total)\b", lowered):
+        descriptor = category or (
+            "that year" if year_bounds else "this period" if bounds else "the retrieved receipts"
+        )
         message = f"Recorded spending for {descriptor}: {_format_currency_totals(candidates)} across {len(candidates)} receipt(s)."
     else:
         message = f"I found {len(evidence)} relevant saved receipt(s). Their recorded total is {_format_currency_totals(evidence)}. Ask about a category, month, merchant, highest expenses, or recent receipts for a focused answer."

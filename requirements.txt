@@ -1,9 +1,13 @@
-streamlit>=1.35
-pandas>=2.0
-plotly>=5.20
-scikit-learn>=1.4
-opencv-python-headless>=4.9
-easyocr>=1.7
-reportlab>=4.0
-Pillow>=10.0
-pytest>=8.0
+streamlit>=1.35,<2
+pandas>=2.0,<4
+plotly>=5.20,<7
+# Persisted classifier artifact was serialized with scikit-learn 1.8.0.
+scikit-learn>=1.8,<1.9
+numpy>=2.0,<3
+opencv-python-headless>=4.9,<6
+easyocr>=1.7.2,<2
+reportlab>=4.0,<5
+Pillow>=10.0,<13
+certifi>=2024.2.2,<2027
+pytest>=8.0,<10
+PyMuPDF>=1.24,<2

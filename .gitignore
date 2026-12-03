@@ -8,6 +8,7 @@
 
 # Python environments, bytecode, and test/tool caches
 .venv/
+.venv.*/
 venv/
 env/
 __pycache__/
@@ -23,6 +24,11 @@ data/
 *.db
 *.sqlite
 *.sqlite3
+
+# Local release records and unapproved UI captures
+FINAL_EXECUTION_STATUS.md
+docs/ADVANCED_HYBRID_AUDIT.md
+docs/screenshots/
 
 # OS/editor files and temporary output
 .DS_Store

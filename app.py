@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +11,11 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from receipt_analyzer.classifier import MODEL_PATH, classify_expense, evaluate_classifiers
+from receipt_analyzer.classifier import MODEL_PATH, classify_expense, evaluate_classifiers, clear_model_cache
 from receipt_analyzer.database import (
     CATEGORIES,
     DATABASE_PATH,
+    DATA_DIR,
     UPLOAD_DIR,
     delete_all_receipts,
     delete_demo_receipts,
@@ -22,13 +24,26 @@ from receipt_analyzer.database import (
     get_duplicate_groups,
     get_receipt_items,
     get_receipts,
+    get_user_corrections,
+    get_budgets,
     initialize_database,
+    save_budget,
+    delete_budget,
     save_receipt,
     update_receipt,
 )
 from receipt_analyzer.exports import export_receipts_csv, export_receipts_pdf
 from receipt_analyzer.processing import analyze_receipt, clean_text, parse_money
 from receipt_analyzer.rag import answer_question
+from receipt_analyzer.forecast import monthly_forecast
+from receipt_analyzer.exchange_rates import get_exchange_rate
+from receipt_analyzer.backups import create_backup_bytes, inspect_backup_bytes, restore_backup_bytes
+from receipt_analyzer.ml_evaluation import evaluate_model_suite, promote_selected_model
+from receipt_analyzer.budgets import budget_status
+from receipt_analyzer.anomaly import detect_expense_anomalies
+from receipt_analyzer.integrity import analyze_receipt_integrity, find_perceptual_duplicates
+from receipt_analyzer.product_prices import compare_product_prices
+from receipt_analyzer.auth import account_exists, authenticate, create_account, session_is_expired
 
 
 st.set_page_config(
@@ -92,7 +107,59 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+def authentication_gate() -> bool:
+    if st.session_state.get("authenticated"):
+        last = st.session_state.get("last_activity_at")
+        if isinstance(last, datetime) and session_is_expired(last):
+            st.session_state.pop("authenticated", None)
+            st.session_state.pop("authenticated_username", None)
+            st.session_state.pop("last_activity_at", None)
+            st.info("Your local session expired after 30 minutes of inactivity. Sign in again.")
+        else:
+            st.session_state.last_activity_at = datetime.now(timezone.utc)
+            return True
+
+    if not account_exists():
+        st.title("Create your local account")
+        st.caption("This account protects access to the app on this device. The password is stored as a salted scrypt hash.")
+        with st.form("create-local-account"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            confirmation = st.text_input("Confirm password", type="password")
+            submitted = st.form_submit_button("Create account", type="primary")
+        if submitted:
+            try:
+                create_account(username, password, confirmation)
+                st.session_state.authenticated = True
+                st.session_state.authenticated_username = username.strip()
+                st.session_state.last_activity_at = datetime.now(timezone.utc)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        return False
+
+    st.title("Sign in to Smart Receipt")
+    with st.form("local-login"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
+    if submitted:
+        result = authenticate(username, password)
+        if result["ok"]:
+            st.session_state.authenticated = True
+            st.session_state.authenticated_username = result["username"]
+            st.session_state.last_activity_at = datetime.now(timezone.utc)
+            st.rerun()
+        elif result["reason"] == "locked":
+            st.error("Sign-in is temporarily locked after repeated failures. Try again in 15 minutes.")
+        else:
+            st.error("Username or password was not accepted.")
+    return False
+
+
 initialize_database()
+if not authentication_gate():
+    st.stop()
 
 
 def _records() -> list[dict[str, Any]]:
@@ -192,7 +259,7 @@ def _total_amount(records: list[dict[str, Any]]) -> float:
 
 
 def _training_examples(records: list[dict[str, Any]]) -> list[dict[str, str]]:
-    examples = []
+    examples = get_user_corrections()
     for row in records:
         if row.get("category") and row.get("ocr_text"):
             examples.append({
@@ -310,24 +377,27 @@ def dashboard_page(records: list[dict[str, Any]]) -> None:
 def upload_page(records: list[dict[str, Any]]) -> None:
     st.markdown('<div class="eyebrow">From image to insight</div>', unsafe_allow_html=True)
     st.title("Upload receipts")
-    st.caption("Images are processed locally. Review detected details before saving anything.")
+    st.caption("Images and PDFs are processed locally. Review detected details before saving anything.")
     uploads = st.file_uploader(
-        "Choose receipt images",
-        type=["jpg", "jpeg", "png"],
+        "Choose receipt images or PDFs",
+        type=["jpg", "jpeg", "png", "pdf"],
         accept_multiple_files=True,
-        help="JPG, JPEG, and PNG. OCR may download its local English model the first time it runs.",
+        help="JPG, JPEG, PNG, and PDF. Selectable PDF text is extracted first; scanned pages use local OCR.",
     )
     if not uploads:
-        st.info("Choose one or more receipt images to begin.")
+        st.info("Choose one or more receipt images or PDFs to begin.")
         return
     upload_data = {file.name: file.getvalue() for file in uploads}
-    for name, image_data in upload_data.items():
-        st.image(image_data, caption=name, width=320)
+    for name, receipt_data in upload_data.items():
+        if name.lower().endswith(".pdf"):
+            st.info(f"PDF received: {name}. The original file will be preserved.")
+        else:
+            st.image(receipt_data, caption=name, width=320)
 
-    if st.button("Process images with OCR", type="primary", use_container_width=True):
+    if st.button("Process receipts with OCR", type="primary", use_container_width=True):
         if "processed_receipts" not in st.session_state:
             st.session_state.processed_receipts = {}
-        progress = st.progress(0, text="Preparing receipt images…")
+        progress = st.progress(0, text="Preparing receipts…")
         for index, (name, image_data) in enumerate(upload_data.items()):
             try:
                 result = analyze_receipt(image_data)
@@ -367,7 +437,9 @@ def upload_page(records: list[dict[str, Any]]) -> None:
             confidence = result.get("ocr_confidence")
             st.caption(f"OCR confidence: {confidence:.1%}" if confidence is not None else "OCR confidence: Not available")
             quality = result.get("image_quality", {})
-            if quality:
+            if result.get("source_type") == "pdf":
+                st.caption(f"PDF pages: {result['page_count']} · pages processed with OCR: {result['ocr_pages']}")
+            elif quality:
                 st.caption(
                     "Image quality: "
                     f"{quality['width']:.0f}×{quality['height']:.0f}px · "
@@ -380,10 +452,17 @@ def upload_page(records: list[dict[str, Any]]) -> None:
                 )
         with model_col:
             st.markdown("**Model predictions**")
-            st.write(f"Logistic Regression: **{result['category']}** · {result['confidence']:.1%}")
-            st.write(f"Neural network (MLP): **{result['neural_category']}** · {result['neural_confidence']:.1%}")
-            st.caption("Confidence scores are not independently evaluated accuracy. Corrected categories are reused for future training.")
-            if result["confidence_warning"] or result["neural_confidence_warning"]:
+            st.write(f"**Final recommendation: {result.get('category', 'Other')}**")
+            st.caption(f"Status: {result.get('agreement_status', 'unknown').replace('_', ' ').title()}")
+            if result.get('explanation'):
+                st.caption(f"Reason: {result['explanation']}")
+            st.divider()
+            st.write(f"{result.get('primary_model_name', 'Primary model')}: **{result.get('category', 'Other')}** · {result.get('confidence', 0):.1%}")
+            st.write(f"Logistic Regression comparison: **{result.get('logistic_category', result['category'])}** · {result.get('logistic_confidence', result['confidence']):.1%}")
+            st.caption("Scores are model evidence values and are not calibrated probabilities. Corrected categories are reused for future training.")
+            if result.get("needs_review"):
+                st.warning("⚠️ Review required: Models disagree or confidence is low. Please verify the category before saving.")
+            elif result["confidence_warning"] or result["neural_confidence_warning"]:
                 st.warning("Low model confidence. Review and correct the category before saving.")
         if result.get("warnings"):
             for warning in result["warnings"]:
@@ -429,7 +508,13 @@ def upload_page(records: list[dict[str, Any]]) -> None:
                 tax_percentage_value = _reviewed_tax_rate(tax_percentage)
                 saved_date = _reviewed_date(receipt_date)
                 updated_ocr = st.session_state.get(f"ocr-{name}", "")
-                save_receipt(
+
+                classification_text = " ".join(
+                    str(result.get(field) or "") for field in ("merchant", "ocr_text")
+                )
+                predicted_category = result.get("category", "Other")
+
+                receipt_id = save_receipt(
                     {
                         **result,
                         "merchant": merchant.strip() or None,
@@ -446,6 +531,17 @@ def upload_page(records: list[dict[str, Any]]) -> None:
                         "filename": name,
                     }
                 )
+
+                if category != predicted_category:
+                    from receipt_analyzer.classifier import save_user_correction
+                    save_user_correction(
+                        receipt_id,
+                        classification_text,
+                        predicted_category,
+                        category
+                    )
+                    st.info(f"Category correction saved: {predicted_category} → {category}. This will improve future predictions.")
+
                 del st.session_state.processed_receipts[name]
                 st.success(f"Saved **{name}**.")
                 st.rerun()
@@ -562,7 +658,13 @@ def history_page(records: list[dict[str, Any]]) -> None:
         if extraction_confidence is not None and extraction_confidence < 0.8:
             st.warning("This total needs review. Re-run OCR on the saved image or edit the receipt.")
         if selected.get("image_path") and Path(selected["image_path"]).is_file():
-            st.image(selected["image_path"], caption=selected.get("filename") or "Receipt image", use_container_width=True)
+            if str(selected.get("filename") or "").lower().endswith(".pdf"):
+                st.info("Original PDF receipt")
+                st.download_button("Download original PDF", Path(selected["image_path"]).read_bytes(),
+                                   file_name=selected.get("filename") or "receipt.pdf", mime="application/pdf",
+                                   key=f"download-pdf-{selected_id}")
+            else:
+                st.image(selected["image_path"], caption=selected.get("filename") or "Receipt image", use_container_width=True)
         else:
             st.caption("No original image is stored for this record.")
     with right:
@@ -572,8 +674,21 @@ def history_page(records: list[dict[str, Any]]) -> None:
         if items:
             st.markdown("**Detected items**")
             st.dataframe(pd.DataFrame(items), hide_index=True, use_container_width=True)
+    integrity = analyze_receipt_integrity(selected, records, items)
+    with st.expander("Receipt integrity review"):
+        st.write(f"Status: **{integrity['status']}**")
+        for indicator in integrity["indicators"]:
+            st.warning(f"{indicator['label']}: {indicator['reason']}")
+        if st.button("Check for visually similar receipts", key=f"visual-check-{selected_id}"):
+            st.session_state[f"visual-matches-{selected_id}"] = find_perceptual_duplicates(selected, records)
+        visual_matches = st.session_state.get(f"visual-matches-{selected_id}", [])
+        for match in visual_matches:
+            st.warning(f"{match['label']} #{match['receipt_id']}: {match['reason']}")
+        if f"visual-matches-{selected_id}" in st.session_state and not visual_matches:
+            st.caption("No visually similar raster receipts were found in the current history.")
+        st.caption(integrity["disclaimer"])
     if selected.get("image_path") and Path(selected["image_path"]).is_file():
-        if st.button("Re-run OCR on original image", key=f"reprocess-{selected_id}"):
+        if st.button("Re-run OCR on original receipt", key=f"reprocess-{selected_id}"):
             try:
                 with st.spinner("Reprocessing the original receipt image…"):
                     st.session_state[f"reprocessed-{selected_id}"] = analyze_receipt(
@@ -651,6 +766,12 @@ def history_page(records: list[dict[str, Any]]) -> None:
                         "description": description.strip(),
                         "amount": _reviewed_amount(item_amount, "Item amount"),
                     })
+
+                original_category = selected.get("category", "Other")
+                classification_text = " ".join(
+                    str(selected.get(field) or "") for field in ("merchant", "ocr_text")
+                )
+
                 update_receipt(
                     selected_id,
                     {
@@ -675,6 +796,17 @@ def history_page(records: list[dict[str, Any]]) -> None:
                         "items": updated_items,
                     },
                 )
+
+                if edit_category != original_category:
+                    from receipt_analyzer.classifier import save_user_correction
+                    save_user_correction(
+                        selected_id,
+                        classification_text,
+                        original_category,
+                        edit_category
+                    )
+                    st.info(f"Category correction saved: {original_category} → {edit_category}. This will improve future predictions.")
+
                 st.session_state.pop(f"reprocessed-{selected_id}", None)
                 st.success("Receipt updated.")
                 st.rerun()
@@ -769,6 +901,57 @@ def analytics_page(records: list[dict[str, Any]]) -> None:
         )
         st.dataframe(comparison.sort_values("month", ascending=False), hide_index=True, use_container_width=True)
 
+    st.subheader("Monthly spending estimate")
+    forecast = monthly_forecast(records)
+    if forecast["insufficient_history"]:
+        st.info("Forecast unavailable: each currency needs at least three complete months with recorded spending.")
+    else:
+        st.caption(f"Target month: {forecast['target_month']}. {forecast['limitation']}")
+        st.dataframe([
+            {"Currency": row["currency"], "Estimate": f"{row['forecast']:,.2f}",
+             "Descriptive range": f"{row['lower']:,.2f} – {row['upper']:,.2f}",
+             "Months used": ", ".join(row["months_used"])}
+            for row in forecast["forecasts"]
+        ], hide_index=True, use_container_width=True)
+
+
+def budgets_page(records: list[dict[str, Any]]) -> None:
+    st.markdown('<div class="eyebrow">Plan and review</div>', unsafe_allow_html=True)
+    st.title("Budget management")
+    st.caption("Budgets are tracked by month and currency. Category budgets use the selected category; overall budgets include all categories in that currency.")
+    month = st.date_input("Budget month", value=date.today().replace(day=1), key="budget_month").strftime("%Y-%m")
+    with st.form("budget_create"):
+        cols = st.columns(4)
+        category = cols[0].selectbox("Category", ["All categories", *CATEGORIES], key="budget_category")
+        currency = cols[1].selectbox("Currency", ["USD", "EUR", "GBP", "INR", "CAD", "AUD", "Not detected"], key="budget_currency")
+        amount = cols[2].number_input("Monthly limit", min_value=0.01, value=100.0, step=10.0, key="budget_amount")
+        submitted = cols[3].form_submit_button("Save budget", type="primary")
+        if submitted:
+            save_budget(month, category, currency, amount)
+            st.success("Budget saved.")
+            st.rerun()
+
+    budgets = get_budgets()
+    if not budgets:
+        st.info("No budgets configured yet.")
+        return
+    status_rows = budget_status(budgets, records)
+    st.dataframe([{"ID": row["id"], "Month": row["month"], "Category": row["category"], "Currency": row["currency"],
+                   "Budget": row["amount"], "Spent": row["spent"], "Remaining": row["remaining"], "Over by": row["overspent"], "Status": row["status"]}
+                  for row in status_rows], hide_index=True, use_container_width=True)
+    selected = st.selectbox("Edit or delete budget", budgets, format_func=lambda b: f"{b['month']} · {b['category']} · {b['currency']} {b['amount']:.2f}", key="budget_selected")
+    edit_cols = st.columns([1, 1, 1, 1, 1])
+    edit_month = edit_cols[0].text_input("Edit month (YYYY-MM)", value=selected["month"], key="budget_edit_month")
+    edit_category = edit_cols[1].selectbox("Edit category", ["All categories", *CATEGORIES], index=( ["All categories", *CATEGORIES].index(selected["category"]) if selected["category"] in ["All categories", *CATEGORIES] else 0), key="budget_edit_category")
+    edit_currency = edit_cols[2].selectbox("Edit currency", ["USD", "EUR", "GBP", "INR", "CAD", "AUD", "Not detected"], index=( ["USD", "EUR", "GBP", "INR", "CAD", "AUD", "Not detected"].index(selected["currency"]) if selected["currency"] in ["USD", "EUR", "GBP", "INR", "CAD", "AUD", "Not detected"] else 0), key="budget_edit_currency")
+    edit_amount = edit_cols[3].number_input("Edit limit", min_value=0.01, value=float(selected["amount"]), key="budget_edit_amount")
+    if edit_cols[4].button("Update budget"):
+        save_budget(edit_month, edit_category, edit_currency, edit_amount, selected["id"])
+        st.rerun()
+    if st.button("Delete selected budget"):
+        delete_budget(selected["id"])
+        st.rerun()
+
 
 def assistant_page(records: list[dict[str, Any]]) -> None:
     st.markdown('<div class="eyebrow">Answers from your own receipts</div>', unsafe_allow_html=True)
@@ -790,7 +973,11 @@ def assistant_page(records: list[dict[str, Any]]) -> None:
         submitted = st.form_submit_button("Ask", type="primary")
     question = selected_question or (typed_question if submitted else "")
     if question:
-        result = answer_question(question, records)
+        evidence_records = [
+            {**row, "items": get_receipt_items(int(row["id"]))}
+            for row in records if row.get("id") is not None
+        ]
+        result = answer_question(question, evidence_records)
         st.markdown(f"**You asked:** {question}")
         st.success(result["answer"])
         if result["receipts"]:
@@ -811,19 +998,98 @@ def assistant_page(records: list[dict[str, Any]]) -> None:
         st.info("The assistant has no receipts to search yet.")
 
 
+def insights_page(records: list[dict[str, Any]]) -> None:
+    st.markdown('<div class="eyebrow">Review unusual patterns</div>', unsafe_allow_html=True)
+    st.title("Expense anomaly indicators")
+    result = detect_expense_anomalies(records)
+    st.caption(result["interpretation"])
+    if result["insufficient_currencies"]:
+        st.info(
+            "More history is required before statistical indicators are available for: "
+            + ", ".join(result["insufficient_currencies"])
+            + f". At least {result['minimum_history']} dated, positive-total receipts per currency are required."
+        )
+    if not result["currencies_analyzed"]:
+        return
+    st.caption("Currencies analyzed separately: " + ", ".join(result["currencies_analyzed"]))
+    if result["findings"]:
+        st.dataframe(
+            [{"Receipt": row["receipt_id"], "Date": row["receipt_date"],
+              "Merchant": row["merchant"], "Category": row["category"],
+              "Amount": _money(row["amount"], row["currency"]), "Review status": row["label"],
+              "Reason": row["reason"]} for row in result["findings"]],
+            hide_index=True, use_container_width=True,
+        )
+    else:
+        st.success("No records were flagged for review in the available history.")
+
+
+def product_prices_page(records: list[dict[str, Any]]) -> None:
+    st.markdown('<div class="eyebrow">Compare like with like</div>', unsafe_allow_html=True)
+    st.title("Product price intelligence")
+    st.caption(
+        "Exact normalized item names are compared only when an explicit package size is recognized; "
+        "currencies remain separate. Unmatched quantities are excluded."
+    )
+    receipts_with_items = [
+        {**row, "items": get_receipt_items(int(row["id"]))}
+        for row in records if row.get("id") is not None
+    ]
+    result = compare_product_prices(receipts_with_items)
+    if not result["comparisons"]:
+        st.info("No product has enough dated, sized, priced observations for comparison yet.")
+    else:
+        trend_rows = [
+            {"Product": f"{row['product']} · {row['package_size']}",
+             "Currency": row["currency"], "Date": observation["date"],
+             "Price": observation["amount"], "Merchant": observation["merchant"]}
+            for row in result["comparisons"] for observation in row["evidence"]
+        ]
+        trend = px.line(trend_rows, x="Date", y="Price", color="Product", facet_row="Currency",
+                        markers=True, hover_data=["Merchant"], labels={"Date": "", "Price": "Recorded price"})
+        st.plotly_chart(_chart_layout(trend), use_container_width=True)
+        st.dataframe(
+            [{"Product": row["product"], "Package size": row["package_size"],
+              "Currency": row["currency"], "Observations": row["observations"],
+              "First price": row["first_price"], "Latest price": row["latest_price"],
+              "Change": row["change"], "Change %": row["change_percent"],
+              "Merchants": ", ".join(row["merchants"]), "Status": row["label"]}
+             for row in result["comparisons"]],
+            hide_index=True, use_container_width=True,
+        )
+        for row in result["comparisons"]:
+            if len(row["merchants"]) > 1:
+                st.caption(
+                    f"{row['product']} ({row['package_size']}, {row['currency']}): "
+                    f"observed at {', '.join(row['merchants'])}. This is a recorded-price comparison, not a recommendation."
+                )
+            for alert in row["merchant_price_alerts"]:
+                st.warning(
+                    f"Needs review: {row['product']} at {alert['merchant']} on {alert['date']} "
+                    f"was {alert['deviation_percent']:.0f}% from that merchant's prior median "
+                    f"for the same recognized package size."
+                )
+    if result["skipped_unmatched_or_unpriced_items"]:
+        st.caption(f"Skipped {result['skipped_unmatched_or_unpriced_items']} item(s) without recognized size or price data.")
+
+
 def _sample_records() -> list[dict[str, Any]]:
     today = date.today()
     samples = [
-        ("Harbor Cafe", "Food", "coffee breakfast croissant", 14.80, 1.12, 0),
+        ("Harbor Cafe", "Food & Dining", "coffee breakfast croissant", 14.80, 1.12, 0),
         ("Green Market", "Groceries", "produce milk bread eggs groceries", 63.42, 4.77, 2),
-        ("Metro Transit", "Transport", "monthly transit pass", 32.00, 0.00, 5),
-        ("Northside Pharmacy", "Healthcare", "prescription vitamins pharmacy", 21.35, 1.60, 9),
+        ("Metro Transit", "Transportation", "monthly transit pass", 32.00, 0.00, 5),
+        ("Northside Pharmacy", "Healthcare & Pharmacy", "prescription vitamins pharmacy", 21.35, 1.60, 9),
         ("City Books", "Education", "notebook study guide bookstore", 28.95, 2.17, 15),
         ("Sunset Cinema", "Entertainment", "movie tickets refreshments", 37.50, 2.81, 21),
-        ("Cloudline Mobile", "Bills", "wireless monthly service bill", 49.00, 0.00, 33),
-        ("Trailside Outfitters", "Shopping", "walking shoes outdoor gear", 89.99, 6.75, 43),
+        ("Cloudline Mobile", "Utilities & Bills", "wireless monthly service bill", 49.00, 0.00, 33),
+        ("Trailside Outfitters", "Shopping & Lifestyle", "walking shoes outdoor gear", 89.99, 6.75, 43),
         ("North Bay Hotel", "Travel", "hotel room travel stay", 156.00, 11.70, 57),
-        ("Daily Table", "Food", "lunch sandwich salad", 18.25, 1.37, 68),
+        ("Daily Table", "Food & Dining", "lunch sandwich salad", 18.25, 1.37, 68),
+        ("Urban Style", "Clothing & Apparel", "jeans jacket shirt apparel", 129.99, 10.40, 10),
+        ("Tech World", "Electronics", "laptop charger headphones", 249.99, 19.99, 12),
+        ("Shell Station", "Fuel", "gasoline unleaded fill up", 65.00, 0.00, 14),
+        ("FitLife Gym", "Personal Care", "gym membership fitness", 59.99, 0.00, 18),
     ]
     results = []
     for merchant, category, text, amount, tax, days_ago in samples:
@@ -846,11 +1112,21 @@ def settings_page() -> None:
     st.markdown('<div class="eyebrow">Your data, your device</div>', unsafe_allow_html=True)
     st.title("Settings")
     st.write("Receipt images, OCR text, and expense records are stored locally in SQLite.")
+    st.subheader("Local account and privacy")
+    st.write(
+        "Access requires your local account. Sessions expire after 30 minutes of inactivity, "
+        "and repeated failed sign-ins are temporarily locked. New database and upload files use "
+        "owner-only permissions on POSIX systems."
+    )
+    st.warning(
+        "SQLite and downloaded backups are not encrypted at rest. Protect this account, your "
+        "macOS user account, and any backup files. Receipts are not sent to an external AI service."
+    )
     st.code(f"Database: {DATABASE_PATH}\nImage storage: {UPLOAD_DIR}", language="text")
     st.subheader("Expense classifiers")
     st.caption(
-        "TF-IDF + Logistic Regression and a CPU-friendly MLP neural network are trained locally. "
-        "The saved model artifact contains built-in training examples, not receipt OCR text."
+        "The active TF-IDF classifier and Logistic Regression comparison model run locally. "
+        "The saved model artifact contains built-in training examples, not receipt OCR text. Scores are not calibrated probabilities."
     )
     st.code(f"Model file: {MODEL_PATH}", language="text")
     if st.button("Evaluate classifiers on held-out examples"):
@@ -870,6 +1146,60 @@ def settings_page() -> None:
                 hide_index=True,
                 use_container_width=True,
             )
+    st.subheader("Full model and feature comparison")
+    st.caption("Validation selects among MLP, Logistic Regression, Linear SVM, and ComplementNB with word, character, and combined TF-IDF. The final test set is used only once for the selected pipeline.")
+    if st.button("Run leakage-safe model comparison", key="run_model_suite"):
+        with st.spinner("Tuning candidates on training and validation partitions…"):
+            st.session_state.model_suite_result = evaluate_model_suite()
+    suite = st.session_state.get("model_suite_result")
+    if suite:
+        selected = suite["selected"]
+        st.success(f"Validation-selected model: {selected['family']} · {selected['features']} TF-IDF · parameter {selected['parameter']} · validation macro F1 {selected['validation_macro_f1']:.3f}")
+        st.dataframe([{k: row[k] for k in ("family", "features", "parameter", "validation_macro_f1", "validation_weighted_f1", "training_seconds")} for row in suite["validation_candidates"]], hide_index=True, use_container_width=True)
+        st.markdown("**Untouched test evaluation**")
+        test_result = suite["test"]
+        st.write(f"Macro F1 {test_result['macro_f1']:.3f} · Weighted F1 {test_result['weighted_f1']:.3f} · {test_result['samples']} test examples · model size {test_result['model_size_bytes']:,} bytes · prediction {test_result['prediction_seconds_per_sample']*1000:.3f} ms/sample")
+        st.dataframe(pd.DataFrame.from_dict(test_result["per_category"], orient="index"), use_container_width=True)
+        st.dataframe(pd.DataFrame(test_result["confusion_matrix"], index=test_result["labels"], columns=test_result["labels"]), use_container_width=True)
+        st.caption(suite["tuning"] + " Corpus: " + suite["dataset"])
+        if st.button("Make selected model the active classifier", key="promote_selected_model"):
+            promote_selected_model(suite)
+            clear_model_cache()
+            st.success("Selected model promoted. A complete pre-promotion safety archive was saved in data/backups/.")
+            st.rerun()
+    st.subheader("Optional exchange-rate estimate")
+    st.caption("Rates come from Frankfurter and are cached locally for 12 hours. Converted values are estimates; saved receipt amounts are never changed.")
+    rate_cols = st.columns(3)
+    base_currency = rate_cols[0].selectbox("From currency", ["USD", "EUR", "GBP", "INR", "CAD", "AUD"], key="rate_base")
+    quote_currency = rate_cols[1].selectbox("To currency", ["USD", "EUR", "GBP", "INR", "CAD", "AUD"], index=1, key="rate_quote")
+    conversion_amount = rate_cols[2].number_input("Amount to estimate", min_value=0.0, value=100.0, key="rate_amount")
+    if st.button("Get exchange rate"):
+        result = get_exchange_rate(base_currency, quote_currency)
+        if result["rate"] is None:
+            st.warning("No current or cached rate is available. Check your connection and try again.")
+        else:
+            state = "stale cached rate" if result["stale"] else "cached rate" if result["cached"] else "online rate"
+            st.info(f"Estimate: {conversion_amount:,.2f} {base_currency} ≈ {conversion_amount * result['rate']:,.2f} {quote_currency}. Rate {result['rate']:.6g} dated {result['rate_date']} ({state}; fetched {result['fetched_at'] or 'not applicable'}). This is an estimate, not a change to the receipt.")
+
+    st.divider()
+    st.subheader("Backup and restore")
+    st.write("A backup contains the SQLite database, receipt images, and local model artifacts. The archive includes SHA-256 checksums.")
+    backup_blob = create_backup_bytes()
+    st.download_button("Download verified backup", backup_blob, file_name=f"smart-receipt-backup-{date.today().isoformat()}.zip", mime="application/zip")
+    uploaded_backup = st.file_uploader("Select a Smart Receipt backup", type=["zip"], key="restore_upload")
+    if uploaded_backup:
+        try:
+            inspected = inspect_backup_bytes(uploaded_backup.getvalue())
+            st.success("Backup archive and checksums are valid; its database passes SQLite integrity_check.")
+            st.json({"created_at": inspected["manifest"].get("created_at"), "files": inspected["file_count"], "images": inspected["image_count"], "models": inspected["model_count"], "database_records": inspected["database_counts"]})
+            st.warning("Restoring replaces the current database, images, and model artifacts. A local safety copy will be retained before replacement.")
+            confirm_restore = st.checkbox("I reviewed the backup contents and want to replace the current local data", key="confirm_restore")
+            if st.button("Restore this backup", type="primary", disabled=not confirm_restore):
+                result = restore_backup_bytes(uploaded_backup.getvalue())
+                st.success(f"Restore completed. Safety copy retained at {result['safety_copy']}.")
+                st.rerun()
+        except ValueError as exc:
+            st.error(f"Backup rejected: {exc}")
             st.markdown("Confusion matrix (rows = actual, columns = predicted)")
             st.dataframe(
                 pd.DataFrame(
@@ -920,12 +1250,20 @@ PAGES = {
     "Upload Receipts": upload_page,
     "Receipt History": history_page,
     "Analytics": analytics_page,
+    "Budgets": budgets_page,
     "AI Expense Assistant": assistant_page,
+    "Anomaly Indicators": insights_page,
+    "Product Prices": product_prices_page,
 }
 
 with st.sidebar:
     st.markdown("## 🧾 Smart Receipt")
     st.caption("Private, local expense tracking")
+    st.caption(f"Signed in as {st.session_state.get('authenticated_username', 'local user')}")
+    if st.button("Sign out", key="sign_out"):
+        for key in ("authenticated", "authenticated_username", "last_activity_at"):
+            st.session_state.pop(key, None)
+        st.rerun()
     page = st.radio(
         "Navigation",
         [*PAGES, "Settings"],

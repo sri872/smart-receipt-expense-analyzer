@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -10,10 +11,14 @@ from typing import Any
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+import pymupdf
 
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_PDF_BYTES = 20 * 1024 * 1024
+MAX_PDF_PAGES = 20
+PDF_RENDER_SCALE = 2.0
 
 
 def _decode_image(image_bytes: bytes) -> np.ndarray:
@@ -316,15 +321,23 @@ def preprocess_image(image_bytes: bytes) -> np.ndarray:
     return processed
 
 
-@lru_cache(maxsize=1)
-def _get_ocr_reader() -> Any:
+def configured_ocr_languages() -> tuple[str, ...]:
+    raw = os.environ.get("RECEIPT_OCR_LANGUAGES", "en")
+    languages = tuple(dict.fromkeys(part.strip().lower() for part in raw.split(",") if part.strip()))
+    if not languages or any(not re.fullmatch(r"[a-z]{2,3}", language) for language in languages):
+        raise ValueError("RECEIPT_OCR_LANGUAGES must be a comma-separated list of EasyOCR language codes.")
+    return languages
+
+
+@lru_cache(maxsize=8)
+def _get_ocr_reader(languages: tuple[str, ...] = ("en",)) -> Any:
     try:
         import easyocr
     except ImportError as exc:
         raise RuntimeError(
             "EasyOCR is not installed. Install the project requirements to enable OCR."
         ) from exc
-    return easyocr.Reader(["en"], gpu=False, verbose=False)
+    return easyocr.Reader(list(languages), gpu=False, verbose=False)
 
 
 def run_ocr_details(
@@ -339,7 +352,7 @@ def run_ocr_details(
     list[dict[str, Any]],
 ]:
     processed, diagnostics = preprocess_image_with_diagnostics(image_bytes)
-    reader = _get_ocr_reader()
+    reader = _get_ocr_reader(configured_ocr_languages())
     results = reader.readtext(processed, detail=1, paragraph=False)
     lines = _order_ocr_results(results)
     confidences = [line["confidence"] for line in lines]
@@ -370,7 +383,8 @@ def clean_text(text: str) -> str:
 
 _AMOUNT_PATTERN = re.compile(
     r"(?<![\w.])(?:(?:₹|[$€£])\s*|(?:INR|USD|EUR|GBP|Rs\.?)\s*)?"
-    r"(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\w.])",
+    r"(\d{1,3}(?:,\d{2})*,\d{3}(?:\.\d{1,2})?|"
+    r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?![\w.])",
     re.IGNORECASE,
 )
 
@@ -488,7 +502,8 @@ def _join_split_amount_lines(lines: list[str]) -> list[str]:
     joined: list[str] = []
     bare_amount = re.compile(
         r"^\s*(?:(?:₹|[$€£])\s*|(?:INR|USD|EUR|GBP|Rs\.?)\s*)?"
-        r"\d{1,7}(?:,\d{3})*(?:\.\d{1,2})?\s*%?\s*$",
+        r"(?:\d{1,3}(?:,\d{2})*,\d{3}|\d{1,7}(?:,\d{3})*)"
+        r"(?:\.\d{1,2})?\s*%?\s*$",
         re.IGNORECASE,
     )
     for line in lines:
@@ -667,6 +682,7 @@ def extract_receipt_information(text: str) -> dict[str, Any]:
         (r"£|\bGBP\b", "GBP"),
         (r"\bUSD\b|\$", "USD"),
         (r"\bCAD\b", "CAD"), (r"\bAUD\b", "AUD"), (r"\bEUR\b", "EUR"),
+        (r"\bJPY\b|\bYen\b|¥", "JPY"),
     ]
     currency = next(
         (code for pattern, code in currency_patterns if re.search(pattern, text or "", re.I)),
@@ -686,7 +702,77 @@ def extract_receipt_information(text: str) -> dict[str, Any]:
     }
 
 
+def _analyze_pdf(pdf_bytes: bytes) -> dict[str, Any]:
+    if not pdf_bytes:
+        raise ValueError("The uploaded PDF is empty.")
+    if len(pdf_bytes) > MAX_PDF_BYTES:
+        raise ValueError("The PDF exceeds the 20 MB upload limit.")
+    try:
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except (pymupdf.FileDataError, pymupdf.EmptyFileError, RuntimeError) as exc:
+        raise ValueError("The uploaded file is not a readable PDF.") from exc
+    try:
+        if document.needs_pass:
+            raise ValueError("Encrypted PDFs are not supported. Remove the password and upload again.")
+        if not document.is_pdf or document.page_count < 1:
+            raise ValueError("The PDF contains no readable pages.")
+        if document.page_count > MAX_PDF_PAGES:
+            raise ValueError(f"The PDF exceeds the {MAX_PDF_PAGES}-page processing limit.")
+        raw_pages: list[str] = []
+        extraction_pages: list[str] = []
+        confidences: list[float] = []
+        quality_rows: list[dict[str, Any]] = []
+        refinements: list[dict[str, Any]] = []
+        ocr_pages = 0
+        for number, page in enumerate(document, start=1):
+            embedded = page.get_text("text").strip()
+            if len(re.findall(r"[A-Za-z0-9]", embedded)) >= 12:
+                raw_pages.append(embedded)
+                extraction_pages.append(embedded)
+                continue
+            rect = page.rect
+            if int(rect.width * PDF_RENDER_SCALE) * int(rect.height * PDF_RENDER_SCALE) > MAX_IMAGE_PIXELS:
+                raise ValueError(f"PDF page {number} is too large to render safely.")
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(PDF_RENDER_SCALE, PDF_RENDER_SCALE), alpha=False)
+            if pixmap.width * pixmap.height > MAX_IMAGE_PIXELS:
+                raise ValueError(f"PDF page {number} is too large to process safely.")
+            raw, extraction, confidence, _, _, quality, page_refinements = run_ocr_details(pixmap.tobytes("png"))
+            raw_pages.append(raw)
+            extraction_pages.append(extraction)
+            if confidence is not None:
+                confidences.append(float(confidence))
+            if quality:
+                quality_rows.append(quality)
+            refinements.extend({"page": number, **entry} for entry in page_refinements)
+            ocr_pages += 1
+    finally:
+        document.close()
+
+    raw_text = "\n\n".join(f"--- Page {i} ---\n{text}" for i, text in enumerate(raw_pages, start=1)).strip()
+    extraction_text = "\n\n".join(f"--- Page {i} ---\n{text}" for i, text in enumerate(extraction_pages, start=1)).strip()
+    confidence = float(np.mean(confidences)) if confidences else None
+    extracted = extract_receipt_information(extraction_text)
+    if extracted["total_confidence"] is not None and confidence is not None and confidence < 0.6:
+        extracted["total_confidence"] = min(extracted["total_confidence"], confidence)
+        extracted["warnings"].append(f"Overall PDF OCR confidence is {confidence:.0%}; review amounts before saving.")
+    image_quality: dict[str, Any] = {"pages": len(raw_pages), "ocr_pages": ocr_pages}
+    for key in ("width", "height"):
+        values = [float(row[key]) for row in quality_rows if key in row]
+        if values:
+            image_quality[key] = max(values)
+    for key in ("brightness", "contrast", "sharpness"):
+        values = [float(row[key]) for row in quality_rows if key in row]
+        if values:
+            image_quality[key] = float(np.mean(values))
+    return {**extracted, "ocr_text": raw_text, "extraction_text": extraction_text,
+            "ocr_confidence": confidence, "image_quality": image_quality,
+            "ocr_refinements": refinements, "source_type": "pdf",
+            "page_count": len(raw_pages), "ocr_pages": ocr_pages}
+
+
 def analyze_receipt(image_bytes: bytes) -> dict[str, Any]:
+    if image_bytes.startswith(b"%PDF-"):
+        return _analyze_pdf(image_bytes)
     (
         text,
         extraction_text,
