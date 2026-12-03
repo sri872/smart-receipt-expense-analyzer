@@ -771,11 +771,19 @@ def backup_database(destination: str | Path, db_path: str | Path = DATABASE_PATH
     if target.exists():
         raise FileExistsError(f"Refusing to overwrite existing backup: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(source)) as live, sqlite3.connect(str(target)) as backup:
-        live.backup(backup)
+    descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(descriptor)
+    try:
+        with sqlite3.connect(str(source)) as live, sqlite3.connect(str(target)) as backup:
+            live.backup(backup)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
     if check_database_integrity(target) != "ok":
         target.unlink(missing_ok=True)
         raise sqlite3.DatabaseError("Database backup failed its integrity check.")
+    if os.name == "posix":
+        target.chmod(0o600)
     return target
 
 

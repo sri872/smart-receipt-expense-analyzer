@@ -126,9 +126,11 @@ def promote_selected_model(result: dict[str, Any]) -> None:
         backup.fit(train_x + val_x, train_y + val_y)
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     safety_dir = MODEL_PATH.parent.parent / "backups"
-    safety_dir.mkdir(parents=True, exist_ok=True)
+    safety_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safety_file = safety_dir / f"pre-model-selection-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.zip"
     safety_file.write_bytes(create_backup_bytes())
+    if os.name == "posix":
+        safety_file.chmod(0o600)
     fd, temp_name = tempfile.mkstemp(prefix="classifier-", suffix=".joblib", dir=MODEL_PATH.parent)
     os.close(fd)
     try:

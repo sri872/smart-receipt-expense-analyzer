@@ -32,8 +32,10 @@ def monthly_forecast(receipts: list[dict[str, Any]], as_of: date | None = None, 
         if day < first_this_month:
             grouped[str(row.get("currency") or "Not detected")][day.strftime("%Y-%m")] += amount
     output = []
+    backtests = []
     for currency, months in grouped.items():
-        recent = sorted(months.items())[-3:]
+        ordered = sorted(months.items())
+        recent = ordered[-3:]
         if len(recent) < min_months:
             continue
         values = [v for _, v in recent]
@@ -47,9 +49,30 @@ def monthly_forecast(receipts: list[dict[str, Any]], as_of: date | None = None, 
             "months_used": [m for m, _ in recent],
             "method": "mean of the last three complete months; range is mean ± population standard deviation",
         })
+        errors = []
+        evaluated_months = []
+        for index in range(3, len(ordered)):
+            history = ordered[index - 3:index]
+            history_indices = [int(month[:4]) * 12 + int(month[5:7]) for month, _ in history]
+            target_month, actual = ordered[index]
+            target_index = int(target_month[:4]) * 12 + int(target_month[5:7])
+            if history_indices == list(range(history_indices[0], history_indices[0] + 3)) and target_index == history_indices[-1] + 1:
+                estimate = mean(amount for _, amount in history)
+                errors.append(abs(estimate - actual))
+                evaluated_months.append(target_month)
+        if errors:
+            backtests.append({
+                "currency": currency,
+                "months_evaluated": evaluated_months,
+                "test_months": len(errors),
+                "mae": mean(errors),
+                "method": "walk-forward one-month-ahead forecast using the prior three consecutive observed months",
+            })
     return {
         "target_month": first_this_month.strftime("%Y-%m"),
         "forecasts": sorted(output, key=lambda x: x["currency"]),
+        "backtests": sorted(backtests, key=lambda x: x["currency"]),
         "insufficient_history": not bool(output),
         "limitation": "Descriptive estimate from recorded receipts only; missing receipts, seasonality, and irregular expenses are not modeled. The range is not a confidence interval.",
+        "backtest_limitation": "Walk-forward MAE is available only where recorded historical months are consecutive; it is a small retrospective check, not a guarantee of future accuracy.",
     }
