@@ -24,6 +24,13 @@ data/
 *.db
 *.sqlite
 *.sqlite3
+*.joblib
+
+# Local encrypted/plaintext backup archives
+*.srb
+*.zip
+receipt-restore-stage-*/
+receipt-restore-safety-*/
 
 # Local release records and unapproved UI captures
 FINAL_EXECUTION_STATUS.md

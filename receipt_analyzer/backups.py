@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -16,8 +17,31 @@ from .database import DATABASE_PATH, DATA_DIR, UPLOAD_DIR
 from .classifier import MODEL_PATH
 
 
+MAX_BACKUP_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_BACKUP_MEMBER_BYTES = 128 * 1024 * 1024
+MAX_BACKUP_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_BACKUP_MEMBERS = 10_000
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 200
+
+
 def create_backup_bytes() -> bytes:
     files: dict[str, bytes] = {}
+    total_size = 0
+
+    def add_file(name: str, path: Path) -> None:
+        nonlocal total_size
+        if path.is_symlink():
+            return
+        size = path.stat().st_size
+        if size > MAX_BACKUP_MEMBER_BYTES or total_size + size > MAX_BACKUP_TOTAL_BYTES:
+            raise ValueError("Local data exceeds the backup size limits.")
+        content = path.read_bytes()
+        if len(content) != size:
+            raise OSError(f"File changed while being backed up: {path.name}")
+        files[name] = content
+        total_size += size
+
     if Path(DATABASE_PATH).is_file():
         with tempfile.NamedTemporaryFile(suffix=".db") as snapshot:
             source = sqlite3.connect(str(DATABASE_PATH))
@@ -28,12 +52,16 @@ def create_backup_bytes() -> bytes:
                 target.close()
                 source.close()
             snapshot.seek(0)
-            files["expenses.db"] = snapshot.read()
+            database_copy = snapshot.read(MAX_BACKUP_MEMBER_BYTES + 1)
+            if len(database_copy) > MAX_BACKUP_MEMBER_BYTES:
+                raise ValueError("Database exceeds the backup size limit.")
+            files["expenses.db"] = database_copy
+            total_size += len(database_copy)
     for root_name, root in (("uploads", Path(UPLOAD_DIR)), ("models", MODEL_PATH.parent)):
         if root.exists():
             for path in root.rglob("*"):
-                if path.is_file():
-                    files[f"{root_name}/{path.relative_to(root).as_posix()}"] = path.read_bytes()
+                if path.is_file() and not path.is_symlink():
+                    add_file(f"{root_name}/{path.relative_to(root).as_posix()}", path)
     manifest = {
         "format": "smart-receipt-backup",
         "version": 1,
@@ -47,32 +75,62 @@ def create_backup_bytes() -> bytes:
         archive.writestr("manifest.json", json.dumps(manifest, indent=2))
         for name, content in files.items():
             archive.writestr(name, content)
-    return output.getvalue()
+    result = output.getvalue()
+    if len(result) > MAX_BACKUP_ARCHIVE_BYTES:
+        raise ValueError("Compressed backup exceeds the archive size limit.")
+    return result
 
 
 def inspect_backup_bytes(blob: bytes) -> dict[str, Any]:
     import io
     try:
+        if not isinstance(blob, bytes) or not blob or len(blob) > MAX_BACKUP_ARCHIVE_BYTES:
+            raise ValueError("Backup is empty or exceeds the archive size limit.")
         archive = zipfile.ZipFile(io.BytesIO(blob))
-        names = archive.namelist()
-        if len(names) != len(set(names)) or "manifest.json" not in names:
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
+        if len(infos) > MAX_BACKUP_MEMBERS or len(names) != len(set(names)) or "manifest.json" not in names:
             raise ValueError("Backup has duplicate entries or no manifest.")
+        info_by_name = {info.filename: info for info in infos}
+        manifest_info = info_by_name["manifest.json"]
+        if manifest_info.file_size > MAX_MANIFEST_BYTES:
+            raise ValueError("Backup manifest exceeds the size limit.")
+        _validate_zip_info(manifest_info)
         manifest = json.loads(archive.read("manifest.json"))
-        if manifest.get("format") != "smart-receipt-backup" or manifest.get("version") != 1:
+        if not isinstance(manifest, dict) or manifest.get("format") != "smart-receipt-backup" or manifest.get("version") != 1:
             raise ValueError("Unsupported backup format.")
         components = manifest.get("components", {})
+        if not isinstance(components, dict):
+            raise ValueError("Invalid component metadata.")
         if any(key in components and not isinstance(components[key], bool) for key in ("uploads", "models")):
             raise ValueError("Invalid component metadata.")
         expected = manifest.get("files")
         if not isinstance(expected, dict) or set(names) != set(expected) | {"manifest.json"}:
             raise ValueError("Archive contents do not match its manifest.")
         content: dict[str, bytes] = {}
+        total_uncompressed = manifest_info.file_size
         for name, digest in expected.items():
             item = PurePosixPath(name)
-            if item.is_absolute() or ".." in item.parts or not (name == "expenses.db" or name.startswith(("uploads/", "models/"))):
+            info = info_by_name.get(name)
+            if (
+                not isinstance(name, str)
+                or not name
+                or "\\" in name
+                or item.is_absolute()
+                or item.as_posix() != name
+                or any(part in ("", ".", "..") for part in item.parts)
+                or not (name == "expenses.db" or name.startswith(("uploads/", "models/")))
+                or info is None
+            ):
                 raise ValueError(f"Unsafe or unexpected archive path: {name}")
+            _validate_zip_info(info)
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_BACKUP_TOTAL_BYTES:
+                raise ValueError("Backup exceeds the total uncompressed size limit.")
+            if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest.lower()):
+                raise ValueError(f"Invalid checksum entry for {name}.")
             data = archive.read(name)
-            if hashlib.sha256(data).hexdigest() != digest:
+            if len(data) != info.file_size or hashlib.sha256(data).hexdigest() != digest.lower():
                 raise ValueError(f"Checksum mismatch for {name}.")
             content[name] = data
         if "expenses.db" not in content:
@@ -85,14 +143,33 @@ def inspect_backup_bytes(blob: bytes) -> dict[str, Any]:
                 integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
                 if integrity != "ok":
                     raise ValueError(f"Backup database integrity check failed: {integrity}")
+                foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if foreign_key_errors:
+                    raise ValueError("Backup database contains foreign-key violations.")
                 counts = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                           for table in ("receipts", "receipt_items", "user_corrections")
                           if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()}
             finally:
                 conn.close()
         return {"manifest": manifest, "file_count": len(content), "image_count": sum(k.startswith("uploads/") for k in content), "model_count": sum(k.startswith("models/") for k in content), "database_counts": counts, "content": content}
-    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError) as exc:
+    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"Invalid backup archive: {exc}") from exc
+
+
+def _validate_zip_info(info: zipfile.ZipInfo) -> None:
+    if info.flag_bits & 0x1:
+        raise ValueError("Password-protected ZIP members are not supported.")
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("Backup uses an unsupported compression method.")
+    file_type = (info.external_attr >> 16) & 0o170000
+    if file_type == stat.S_IFLNK:
+        raise ValueError("Backup contains a symbolic link.")
+    if info.file_size < 0 or info.file_size > MAX_BACKUP_MEMBER_BYTES:
+        raise ValueError("Backup contains an invalid or oversized file.")
+    if info.compress_size < 0 or info.compress_size > MAX_BACKUP_ARCHIVE_BYTES:
+        raise ValueError("Backup contains invalid compressed data.")
+    if info.file_size and (info.compress_size == 0 or info.file_size / info.compress_size > MAX_COMPRESSION_RATIO):
+        raise ValueError("Backup compression ratio exceeds the safety limit.")
 
 
 def restore_backup_bytes(blob: bytes) -> dict[str, Any]:

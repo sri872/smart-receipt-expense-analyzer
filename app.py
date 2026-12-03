@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import re
+import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from datetime import date
@@ -38,6 +40,12 @@ from receipt_analyzer.rag import answer_question
 from receipt_analyzer.forecast import monthly_forecast
 from receipt_analyzer.exchange_rates import get_exchange_rate
 from receipt_analyzer.backups import create_backup_bytes, inspect_backup_bytes, restore_backup_bytes
+from receipt_analyzer.secure_backups import (
+    MAGIC as ENCRYPTED_BACKUP_MAGIC,
+    decrypt_backup,
+    encrypt_backup,
+    reencrypt_backup,
+)
 from receipt_analyzer.ml_evaluation import evaluate_model_suite, promote_selected_model
 from receipt_analyzer.budgets import budget_status
 from receipt_analyzer.anomaly import detect_expense_anomalies
@@ -258,6 +266,17 @@ def _total_amount(records: list[dict[str, Any]]) -> float:
     return sum(float(row["total"]) for row in records if row.get("total") is not None)
 
 
+def _clear_backup_passphrase_fields() -> None:
+    for key in (
+        "backup_passphrase",
+        "backup_passphrase_confirm",
+        "restore_backup_passphrase",
+        "rotate_backup_passphrase",
+        "rotate_backup_passphrase_confirm",
+    ):
+        st.session_state[key] = ""
+
+
 def _training_examples(records: list[dict[str, Any]]) -> list[dict[str, str]]:
     examples = get_user_corrections()
     for row in records:
@@ -383,9 +402,16 @@ def upload_page(records: list[dict[str, Any]]) -> None:
         type=["jpg", "jpeg", "png", "pdf"],
         accept_multiple_files=True,
         help="JPG, JPEG, PNG, and PDF. Selectable PDF text is extracted first; scanned pages use local OCR.",
+        max_upload_size=20,
     )
     if not uploads:
         st.info("Choose one or more receipt images or PDFs to begin.")
+        return
+    if len(uploads) > 3:
+        st.error("Process up to three receipts at a time to keep memory use bounded.")
+        return
+    if sum(file.size for file in uploads) > 60 * 1024 * 1024:
+        st.error("The selected receipts exceed the 60 MB combined upload limit.")
         return
     upload_data = {file.name: file.getvalue() for file in uploads}
     for name, receipt_data in upload_data.items():
@@ -913,6 +939,16 @@ def analytics_page(records: list[dict[str, Any]]) -> None:
              "Months used": ", ".join(row["months_used"])}
             for row in forecast["forecasts"]
         ], hide_index=True, use_container_width=True)
+        st.caption(f"Historical check: {forecast['backtest_limitation']}")
+        if forecast["backtests"]:
+            st.dataframe([
+                {"Currency": row["currency"], "Walk-forward MAE": f"{row['mae']:,.2f}",
+                 "Historical test months": row["test_months"],
+                 "Months evaluated": ", ".join(row["months_evaluated"])}
+                for row in forecast["backtests"]
+            ], hide_index=True, use_container_width=True)
+        else:
+            st.caption("No backtest shown: at least four consecutive recorded months are needed for a one-month-ahead check.")
 
 
 def budgets_page(records: list[dict[str, Any]]) -> None:
@@ -1119,8 +1155,9 @@ def settings_page() -> None:
         "owner-only permissions on POSIX systems."
     )
     st.warning(
-        "SQLite and downloaded backups are not encrypted at rest. Protect this account, your "
-        "macOS user account, and any backup files. Receipts are not sent to an external AI service."
+        "The live SQLite database and receipt images are not encrypted by the app. New .srb "
+        "downloads are encrypted; legacy ZIP backups are plaintext. Protect your device and "
+        "backup passphrase. Receipts are not sent to an external AI service."
     )
     st.code(f"Database: {DATABASE_PATH}\nImage storage: {UPLOAD_DIR}", language="text")
     st.subheader("Expense classifiers")
@@ -1183,32 +1220,105 @@ def settings_page() -> None:
 
     st.divider()
     st.subheader("Backup and restore")
-    st.write("A backup contains the SQLite database, receipt images, and local model artifacts. The archive includes SHA-256 checksums.")
-    backup_blob = create_backup_bytes()
-    st.download_button("Download verified backup", backup_blob, file_name=f"smart-receipt-backup-{date.today().isoformat()}.zip", mime="application/zip")
-    uploaded_backup = st.file_uploader("Select a Smart Receipt backup", type=["zip"], key="restore_upload")
+    st.write("New downloadable archives are encrypted and authenticated. Choose a passphrase you can recover later; it is not saved to the database or files. It remains in this active Streamlit session until you clear or close it. The archive contains the database, receipt images, and local classifier artifacts.")
+    st.button("Clear backup passphrase fields", on_click=_clear_backup_passphrase_fields, key="clear_backup_passphrase_fields")
+    backup_passphrase = st.text_input("New backup passphrase (at least 12 characters)", type="password", key="backup_passphrase")
+    backup_confirmation = st.text_input("Confirm backup passphrase", type="password", key="backup_passphrase_confirm")
+    if st.button("Create encrypted backup", key="create_encrypted_backup"):
+        if len(backup_passphrase) < 12:
+            st.error("Use a backup passphrase with at least 12 characters.")
+        elif backup_passphrase != backup_confirmation:
+            st.error("The backup passphrases do not match.")
+        else:
+            try:
+                archive = create_backup_bytes()
+                inspected_local = inspect_backup_bytes(archive)
+                encrypted = encrypt_backup(archive, backup_passphrase)
+                st.session_state.encrypted_backup_blob = encrypted
+                st.session_state.encrypted_backup_created = date.today().isoformat()
+                st.success(
+                    f"Encrypted backup verified: {inspected_local['file_count']} files, "
+                    f"{inspected_local['image_count']} receipt images, "
+                    f"{inspected_local['model_count']} model artifacts."
+                )
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                st.error(f"Could not create a verified encrypted backup: {exc}")
+    if st.session_state.get("encrypted_backup_blob"):
+        st.download_button(
+            "Download encrypted backup",
+            st.session_state.encrypted_backup_blob,
+            file_name=f"smart-receipt-backup-{st.session_state.get('encrypted_backup_created', date.today().isoformat())}.srb",
+            mime="application/octet-stream",
+            key="download_encrypted_backup",
+        )
+
+    uploaded_backup = st.file_uploader(
+        "Select a Smart Receipt backup (.srb encrypted, .zip legacy plaintext)",
+        type=["srb", "zip"],
+        key="restore_upload",
+        max_upload_size=260,
+    )
     if uploaded_backup:
+        backup_blob = uploaded_backup.getvalue()
+        is_encrypted = backup_blob.startswith(ENCRYPTED_BACKUP_MAGIC)
+        restore_passphrase = ""
+        archive_blob: bytes | None = None
+        if is_encrypted:
+            restore_passphrase = st.text_input("Passphrase for this encrypted backup", type="password", key="restore_backup_passphrase")
+            if restore_passphrase:
+                try:
+                    archive_blob = decrypt_backup(backup_blob, restore_passphrase)
+                except ValueError as exc:
+                    st.error(f"Encrypted backup could not be opened: {exc}")
+        else:
+            st.warning("This is a legacy plaintext ZIP backup. It is not confidential; use an encrypted backup for future downloads.")
+            allow_legacy_restore = st.checkbox(
+                "I understand this legacy backup is unencrypted and want to inspect it",
+                key="allow_legacy_backup_inspection",
+            )
+            if allow_legacy_restore:
+                archive_blob = backup_blob
         try:
-            inspected = inspect_backup_bytes(uploaded_backup.getvalue())
-            st.success("Backup archive and checksums are valid; its database passes SQLite integrity_check.")
-            st.json({"created_at": inspected["manifest"].get("created_at"), "files": inspected["file_count"], "images": inspected["image_count"], "models": inspected["model_count"], "database_records": inspected["database_counts"]})
-            st.warning("Restoring replaces the current database, images, and model artifacts. A local safety copy will be retained before replacement.")
-            confirm_restore = st.checkbox("I reviewed the backup contents and want to replace the current local data", key="confirm_restore")
-            if st.button("Restore this backup", type="primary", disabled=not confirm_restore):
-                result = restore_backup_bytes(uploaded_backup.getvalue())
-                st.success(f"Restore completed. Safety copy retained at {result['safety_copy']}.")
-                st.rerun()
+            if archive_blob is not None:
+                inspected = inspect_backup_bytes(archive_blob)
+                st.success("Backup authentication/checksums passed; the archived database passes SQLite integrity and foreign-key checks.")
+                st.json({"created_at": inspected["manifest"].get("created_at"), "files": inspected["file_count"], "images": inspected["image_count"], "models": inspected["model_count"], "database_records": inspected["database_counts"]})
+                if is_encrypted:
+                    with st.expander("Rotate this backup passphrase"):
+                        new_passphrase = st.text_input("New passphrase", type="password", key="rotate_backup_passphrase")
+                        new_passphrase_confirm = st.text_input("Confirm new passphrase", type="password", key="rotate_backup_passphrase_confirm")
+                        source_digest = hashlib.sha256(backup_blob).hexdigest()
+                        if st.button("Create rotated encrypted copy", key="rotate_backup_button"):
+                            if len(new_passphrase) < 12:
+                                st.error("Use a new passphrase with at least 12 characters.")
+                            elif new_passphrase != new_passphrase_confirm:
+                                st.error("The new passphrases do not match.")
+                            else:
+                                st.session_state.rotated_backup_blob = reencrypt_backup(
+                                    backup_blob, restore_passphrase, new_passphrase
+                                )
+                                st.session_state.rotated_backup_source = source_digest
+                        if (
+                            st.session_state.get("rotated_backup_blob")
+                            and st.session_state.get("rotated_backup_source") == source_digest
+                        ):
+                            st.download_button(
+                                "Download rotated encrypted backup",
+                                st.session_state.rotated_backup_blob,
+                                file_name=f"smart-receipt-backup-rotated-{date.today().isoformat()}.srb",
+                                mime="application/octet-stream",
+                                key="download_rotated_backup",
+                            )
+                st.warning("Restoring replaces the current database, images, and model artifacts. A local safety copy will be retained before replacement.")
+                confirm_restore = st.checkbox("I reviewed the backup contents and want to replace the current local data", key="confirm_restore")
+                if st.button("Restore this backup", type="primary", disabled=not confirm_restore):
+                    result = restore_backup_bytes(archive_blob)
+                    st.success(f"Restore completed. Safety copy retained at {result['safety_copy']}.")
+                    st.rerun()
         except ValueError as exc:
             st.error(f"Backup rejected: {exc}")
-            st.markdown("Confusion matrix (rows = actual, columns = predicted)")
-            st.dataframe(
-                pd.DataFrame(
-                    report["confusion_matrix"],
-                    index=report["labels"],
-                    columns=report["labels"],
-                ),
-                use_container_width=True,
-            )
+        except (OSError, sqlite3.Error) as exc:
+            st.error(f"Could not safely complete the backup operation: {exc}")
     st.subheader("Demo data")
     st.markdown(
         '<div class="demo-note"><strong>DEMO DATA</strong> is synthetic and clearly labeled. It is not OCR output from real receipts. You can remove it at any time.</div>',

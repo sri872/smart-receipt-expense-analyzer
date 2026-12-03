@@ -12,7 +12,7 @@ A local-first Streamlit app for reviewing receipt OCR, categorizing expenses, vi
 - Monthly category/overall budgets, with spending, remaining and over-budget totals kept separate by currency.
 - Monthly spending estimates when at least three complete months of history exist for a currency.
 - Optional Frankfurter rate lookup with a timestamped SQLite cache and stale-cache offline fallback; conversion estimates never change saved receipts.
-- In-app integrity-checked ZIP backup and staged restore for the database, receipt images and classifier artifacts.
+- In-app AES-GCM authenticated, encrypted backup downloads; staged restore validates archive limits, checksums, SQLite integrity and foreign keys before replacement.
 - Local account setup and sign-in, persistent login throttling, and 30-minute idle session expiry.
 - Review-only anomaly and receipt-integrity indicators, plus product price comparisons where product names, package sizes, dates and currencies are comparable.
 
@@ -27,6 +27,7 @@ A local-first Streamlit app for reviewing receipt OCR, categorizing expenses, vi
 - Plotly for charts
 - ReportLab for PDF exports
 - PyMuPDF for PDF text extraction and page rendering
+- `cryptography` AES-GCM for encrypted backup archives
 
 ## CV, OCR, NLP, ML, DL, and RAG
 
@@ -58,7 +59,7 @@ On the first OCR request, EasyOCR may download its pretrained English recognitio
 
 By default, SQLite is stored at `data/expenses.db` and receipt images at `data/uploads/`. Override them with `RECEIPT_DB_PATH`, `RECEIPT_UPLOAD_DIR`, and `RECEIPT_DATA_DIR`.
 
-Local data, receipt images, generated classifier models, and backups are excluded from Git. The app provides a single local account using salted scrypt password hashing, persistent five-failure/15-minute lockout, and 30-minute idle session expiry. SQLite databases and downloaded ZIP backups are not encrypted at rest. Protect the device and backups with operating-system access controls.
+Local data, receipt images, generated classifier models, and backups are excluded from Git. The app provides a single local account using salted scrypt password hashing, persistent five-failure/15-minute lockout, and 30-minute idle session expiry. New downloadable `.srb` backup files are encrypted with AES-256-GCM and a scrypt-derived key; the app does not store the passphrase. Legacy ZIP backups and the automatic pre-model-promotion restore point are plaintext archives; keep them on the protected local device and do not transfer them as confidential backups. The live SQLite database and receipt images are plaintext; new files are created owner-only where supported. Check and restrict permissions when using an existing or custom data directory. SQLite is not encrypted by this application. Use macOS FileVault or equivalent device encryption for local database, images, and plaintext recovery archives.
 
 ## Screenshots
 
@@ -70,10 +71,10 @@ No screenshots are included. UI screenshots are intentionally excluded from this
 - The default classifiers are trained on a small built-in text corpus; their predictions and confidence values are not production accuracy guarantees.
 - The assistant is local TF-IDF retrieval plus structured receipt queries, not a general-purpose generative language model.
 - Spending totals and budgets are kept separate by currency. Exchange conversion is an optional reference-rate estimate and never rewrites the source amount.
-- Forecasts require three complete months per currency and show a descriptive range, not a confidence interval; missing months, seasonality and irregular spending are not modeled.
-- Restore requires explicit confirmation, validates checksums and SQLite integrity, stages files, and retains a pre-restore safety copy.
+- Forecasts require three complete months per currency and show a descriptive range, not a confidence interval. Where four consecutive recorded months exist, Analytics also reports a historical one-month walk-forward mean absolute error (MAE). Missing months, seasonality and irregular spending are not modeled, and a short backtest is not a guarantee of future accuracy.
+- Restore requires explicit confirmation, authenticates encrypted backup files, validates checksums, archive sizes/paths, SQLite integrity and foreign keys, stages files, and retains a pre-restore safety copy.
 - Classifier evidence scores are uncalibrated; low evidence and model disagreement are flagged for review.
-- SQLite databases and downloaded backups are not encrypted at rest.
+- The live SQLite database and receipt images are not encrypted by the application. Encrypted downloadable backup files do not change this limitation.
 - Sentence Transformer embeddings and hosted generative AI are not implemented; the assistant uses local TF-IDF retrieval and structured SQLite queries.
 - Language selection is configurable, but non-English OCR accuracy has not been verified.
 - Anomaly analysis and product price trends require sufficient historical transaction and matching item data; the application abstains when that history is insufficient.
@@ -88,3 +89,7 @@ python -m pytest -q
 The test suite includes synthetic receipt image and PDF fixtures generated by the tests; it does not require personal files from `data/uploads/`. OCR regression tests use the local EasyOCR model, which may need to be downloaded on the first OCR run. The model is managed by EasyOCR and is not included in the repository.
 
 Test counts are not a fixed project property and are intentionally not advertised here. Run the command above in the current checkout to see fresh pass, failure, and skip counts. Test results depend on Python/dependency versions and whether the EasyOCR model is available.
+
+## Security documentation
+
+See [Security and Data Protection](docs/SECURITY_AND_DATA_PROTECTION.md) for backup encryption, passphrase recovery/rotation, restore safeguards, and the remaining live-database encryption limitation.
